@@ -11,13 +11,17 @@
 //!   5. send a PointerEvent + KeyEvent and assert the launcher wrote the exact
 //!      easyos 64-byte input-ring slots (evdev: ABS_X/ABS_Y, BTN_LEFT, keycode).
 //!
-//! Linux-only: the Linux backend is `#[cfg(unix)]` (it pwrites a ring file), so on
-//! Windows/macOS this file compiles to nothing and CI there runs the other suites.
-#![cfg(unix)]
+//! Gated to `target_os = "linux"`: this asserts the *Linux* backend specifically
+//! (host-fb sink file -> framebuffer, ring-file input). On macOS/Windows the launcher
+//! selects that OS's backend instead, so the Linux-specific frame/input contract does
+//! not apply; the host-agnostic RFB/WS protocol is covered by rfb_e2e/ws_e2e on every
+//! platform.
+#![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const W: u16 = 64;
@@ -37,12 +41,46 @@ fn compositor_frame() -> Vec<u8> {
     buf
 }
 
-/// Guard that kills the child on drop so a failed assert never leaks a process.
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
+/// Child + a background thread draining its stderr into a shared buffer, so a failed
+/// startup can be reported with the child's actual error instead of a bare EOF.
+struct Launcher {
+    child: Child,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl Launcher {
+    fn spawn(args: &[&str]) -> Launcher {
+        let bin = env!("CARGO_BIN_EXE_easy-os-launcher");
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn easy-os-launcher binary");
+        let mut pipe = child.stderr.take().expect("piped stderr");
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sink.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n])),
+                }
+            }
+        });
+        Launcher { child, stderr }
+    }
+
+    fn stderr_text(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Launcher {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -54,7 +92,6 @@ fn rx(c: &mut TcpStream, n: usize) -> Vec<u8> {
 
 #[test]
 fn launcher_binary_end_to_end_frame_and_input() {
-    // Unique scratch dir per test process.
     let dir = std::env::temp_dir().join(format!("easyos-launcher-e2e-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let fb_path = dir.join("fb.raw");
@@ -63,48 +100,49 @@ fn launcher_binary_end_to_end_frame_and_input() {
     std::fs::write(&fb_path, &frame).unwrap();
     let _ = std::fs::remove_file(&input_path);
 
-    // Pick a free port by binding then releasing it.
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
     let addr = format!("127.0.0.1:{port}");
 
-    // Spawn the ACTUAL binary built by cargo for this integration test.
-    let bin = env!("CARGO_BIN_EXE_easy-os-launcher");
-    let child = Command::new(bin)
-        .args([
-            "--addr", &addr,
-            "--size", "64x48",
-            "--fb", fb_path.to_str().unwrap(),
-            "--input", input_path.to_str().unwrap(),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn easy-os-launcher binary");
-    let _guard = ChildGuard(child);
+    let launcher = Launcher::spawn(&[
+        "--addr", &addr,
+        "--size", "64x48",
+        "--fb", fb_path.to_str().unwrap(),
+        "--input", input_path.to_str().unwrap(),
+    ]);
 
-    // Wait for the listener to come up (retry connect).
+    // Wait for the listener; on early exit report the child's stderr.
     let mut c = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match TcpStream::connect(&addr) {
                 Ok(s) => break s,
                 Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => panic!("launcher never listened on {addr}: {e}"),
+                Err(e) => panic!(
+                    "launcher never listened on {addr}: {e}\n--- child stderr ---\n{}",
+                    launcher.stderr_text()
+                ),
             }
         }
     };
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
 
-    // --- RFB 3.8 handshake ---
-    assert_eq!(&rx(&mut c, 12), b"RFB 003.008\n");
+    // --- RFB 3.8 handshake (report child stderr if the stream dies) ---
+    let mut ver = vec![0u8; 12];
+    if let Err(e) = c.read_exact(&mut ver) {
+        panic!(
+            "failed reading version from {addr}: {e}\n--- child stderr ---\n{}",
+            launcher.stderr_text()
+        );
+    }
+    assert_eq!(&ver, b"RFB 003.008\n");
     c.write_all(b"RFB 003.008\n").unwrap();
-    assert_eq!(rx(&mut c, 2), vec![1u8, 1u8]); // one security type: None
+    assert_eq!(rx(&mut c, 2), vec![1u8, 1u8]);
     c.write_all(&[1u8]).unwrap();
-    assert_eq!(u32::from_be_bytes(rx(&mut c, 4).try_into().unwrap()), 0); // SecurityResult OK
-    c.write_all(&[1u8]).unwrap(); // ClientInit shared flag
+    assert_eq!(u32::from_be_bytes(rx(&mut c, 4).try_into().unwrap()), 0);
+    c.write_all(&[1u8]).unwrap();
 
     let si = rx(&mut c, 24);
     let w = u16::from_be_bytes([si[0], si[1]]);
@@ -113,7 +151,6 @@ fn launcher_binary_end_to_end_frame_and_input() {
     let nl = u32::from_be_bytes([si[20], si[21], si[22], si[23]]) as usize;
     let _name = rx(&mut c, nl);
 
-    // --- Request a full update ---
     let mut req = vec![3u8, 0];
     req.extend_from_slice(&0u16.to_be_bytes());
     req.extend_from_slice(&0u16.to_be_bytes());
@@ -121,12 +158,11 @@ fn launcher_binary_end_to_end_frame_and_input() {
     req.extend_from_slice(&h.to_be_bytes());
     c.write_all(&req).unwrap();
 
-    // FramebufferUpdate header (msg=0, pad, nrects).
     let uh = rx(&mut c, 4);
     assert_eq!(uh[0], 0);
     let nrects = u16::from_be_bytes([uh[2], uh[3]]) as usize;
     assert!(nrects >= 1);
-    // Read ALL rect headers first (the server writes every header, then every body).
+    // Read ALL rect headers first, then every body (server writes headers, then bodies).
     let mut rects = Vec::new();
     for _ in 0..nrects {
         let rh = rx(&mut c, 12);
@@ -138,7 +174,6 @@ fn launcher_binary_end_to_end_frame_and_input() {
         assert_eq!(enc, 0, "expected Raw encoding");
         rects.push((x, y, rw, rhh));
     }
-    // Then read each rect body and verify EVERY pixel against the source frame.
     for &(x, y, rw, rhh) in &rects {
         let body = rx(&mut c, rw as usize * rhh as usize * 4);
         for row in 0..rhh as usize {
@@ -156,22 +191,21 @@ fn launcher_binary_end_to_end_frame_and_input() {
         }
     }
 
-    // --- Send input: pointer(button1 down) at (10,5), then key 'a' down ---
-    let mut pe = vec![5u8, 1]; // msg=5, mask=1 (left button down)
+    // Input: pointer(button1 down) at (10,5), then key 'a' down.
+    let mut pe = vec![5u8, 1];
     pe.extend_from_slice(&10u16.to_be_bytes());
     pe.extend_from_slice(&5u16.to_be_bytes());
     c.write_all(&pe).unwrap();
-    let mut ke = vec![4u8, 1, 0, 0]; // msg=4 KeyEvent, down=1, 2 pad
-    ke.extend_from_slice(&0x61u32.to_be_bytes()); // 'a'
+    let mut ke = vec![4u8, 1, 0, 0];
+    ke.extend_from_slice(&0x61u32.to_be_bytes());
     c.write_all(&ke).unwrap();
 
-    // --- Poll the input ring until the expected 4 slots appear ---
-    // Expected (in write order): ABS_X=10, ABS_Y=5, EV_KEY BTN_LEFT(272)=1, EV_KEY 'a'(30)=1.
+    // Poll the input ring for the 4 expected slots in write order.
     let want: [(u32, u32, u32); 4] = [
-        (3, 0, 10),   // EV_ABS, ABS_X, 10
-        (3, 1, 5),    // EV_ABS, ABS_Y, 5
-        (1, 272, 1),  // EV_KEY, BTN_LEFT, pressed
-        (1, 30, 1),   // EV_KEY, 'a', pressed
+        (3, 0, 10),  // EV_ABS, ABS_X, 10
+        (3, 1, 5),   // EV_ABS, ABS_Y, 5
+        (1, 272, 1), // EV_KEY, BTN_LEFT, pressed
+        (1, 30, 1),  // EV_KEY, 'a', pressed
     ];
     let deadline = Instant::now() + Duration::from_secs(5);
     let got: Vec<(u32, u32, u32)> = loop {
@@ -198,7 +232,11 @@ fn launcher_binary_end_to_end_frame_and_input() {
             }
         }
         if Instant::now() > deadline {
-            panic!("input ring never received 4 slots: {:?}", std::fs::read(&input_path));
+            panic!(
+                "input ring never received 4 slots: {:?}\n--- child stderr ---\n{}",
+                std::fs::read(&input_path),
+                launcher.stderr_text()
+            );
         }
         std::thread::sleep(Duration::from_millis(30));
     };

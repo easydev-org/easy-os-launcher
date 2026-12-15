@@ -28,6 +28,11 @@ impl RfbServer {
     /// (None), ClientInit, and ServerInit carrying the framebuffer geometry.
     pub fn handshake(mut stream: TcpStream, fb: &Framebuffer) -> io::Result<RfbServer> {
         stream.set_nodelay(true).ok();
+        // Force blocking mode for the handshake. On BSD/macOS an accepted socket
+        // inherits the (non-blocking) listener's O_NONBLOCK, so a blocking
+        // read_exact() would spuriously fail with WouldBlock and we would drop the
+        // client. Linux accepted sockets are already blocking, so this is a no-op.
+        stream.set_nonblocking(false).ok();
 
         // 1) ProtocolVersion: send "RFB 003.008\n", read the client's reply.
         stream.write_all(b"RFB 003.008\n")?;
