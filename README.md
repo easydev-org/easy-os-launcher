@@ -30,9 +30,16 @@ servers) host-agnostic.
 - **RFB 3.8 (VNC) server, from scratch** — ProtocolVersion, security type None,
   ClientInit/ServerInit, SetPixelFormat/SetEncodings (consumed), Raw encoding, and
   pointer/keyboard/ClientCutText decoding. **No libvncserver.**
+- **WebSocket ⇄ RFB bridge, from scratch** — an RFC 6455 server handshake
+  (SHA-1 + base64 accept token, verified against the RFC 6455 example) and binary
+  frame wrapping, so **noVNC in a browser connects directly** with no external proxy.
 - **Proven end-to-end**: `tests/rfb_e2e.rs` performs a full RFB handshake and a Raw
   framebuffer update over a real loopback TCP socket and asserts the exact wire
   bytes (including BGRX pixel order and a decoded PointerEvent).
+- **Proven through the browser path**: `tests/ws_e2e.rs` does the RFC 6455 upgrade
+  and then the whole RFB handshake *inside WebSocket frames* through the bridge and
+  checks the pixel, and a live run of `--ws` was driven by a browser-style client
+  to the same result.
 - **Linux backend**: reads the easyos desktop's composed frame (host-fb sink) into
   the framebuffer — a byte-exact passthrough of the compositor's BGRX — and writes
   VNC input into easyos's input ring in the **real 64-byte slot layout** the
@@ -46,10 +53,10 @@ servers) host-agnostic.
 ```sh
 cargo build
 cargo test            # unit + the RFB e2e integration test
-# run the VNC server (Linux backend by default):
+# run the VNC server (Linux backend by default), plus the noVNC WebSocket bridge:
 ./target/debug/easy-os-launcher --addr 0.0.0.0:5900 --size 1920x1080 \
-    --fb /tmp/easyos-fb.raw --input /tmp/easyos-input.ring
-# then point any VNC client at host:5900, or noVNC (add a ws<->tcp bridge).
+    --fb /tmp/easyos-fb.raw --input /tmp/easyos-input.ring --ws 0.0.0.0:6080
+# any VNC client -> host:5900; a browser running noVNC -> ws://host:6080 (no proxy).
 ```
 
 ## Roadmap
@@ -57,8 +64,8 @@ cargo test            # unit + the RFB e2e integration test
 - **Linux display**: right now the easyos desktop chain writes the composed frame
   to a host-fb sink file which the launcher relays. Next: a shared-memory framebuffer
   (no file round-trip) and real DRM/evdev on a physical display.
-- **noVNC web**: a tiny websocket↔RFB bridge + a bundled noVNC page so users just
-  open a URL.
+- **noVNC page**: the ws↔RFB bridge is done; next is serving a bundled noVNC page so
+  users just open a URL instead of loading noVNC themselves.
 - **Windows/macOS/Android base**: implement the easyrt host backends and fill the
   corresponding `PlatformBackend`.
 - **Input seam**: the launcher now speaks the exact easyos 64-byte slot / evdev

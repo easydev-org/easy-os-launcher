@@ -2,11 +2,15 @@
 //!
 //! Usage:
 //!   easy-os-launcher [--addr 0.0.0.0:5900] [--size WxH] [--fb PATH] [--input PATH]
+//!                    [--ws [ADDR]]
 //!
 //! It listens for RFB/VNC clients, handshakes, pumps the platform backend (which
 //! produces the easyos framebuffer), sends dirty rectangles, and injects pointer/
-//! keyboard input back into easyos. A browser attaches via noVNC pointed at this
-//! address (a websocket<->TCP bridge is the only extra piece for pure-browser use).
+//! keyboard input back into easyos.
+//!
+//! With `--ws [ADDR]` it ALSO listens for WebSocket clients (default 0.0.0.0:6080)
+//! and bridges each to the RFB server, so **noVNC in a browser can connect directly**
+//! with no external proxy.
 
 use std::net::TcpListener;
 use std::time::Duration;
@@ -14,50 +18,97 @@ use std::time::Duration;
 use easy_launcher::platform::PlatformBackend;
 use easy_launcher::rfb::RfbServer;
 
-fn parse_args() -> (String, u16, u16, String, String) {
-    let mut addr = "0.0.0.0:5900".to_string();
-    let mut w = 1920u16;
-    let mut h = 1080u16;
-    let mut fb = "/tmp/easyos-fb.raw".to_string();
-    let mut input = "/tmp/easyos-input.ring".to_string();
-    let a: Vec<String> = std::env::args().collect();
+struct Args {
+    addr: String,
+    w: u16,
+    h: u16,
+    fb: String,
+    input: String,
+    ws: Option<String>,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        addr: "0.0.0.0:5900".to_string(),
+        w: 1920,
+        h: 1080,
+        fb: "/tmp/easyos-fb.raw".to_string(),
+        input: "/tmp/easyos-input.ring".to_string(),
+        ws: None,
+    };
+    let argv: Vec<String> = std::env::args().collect();
     let mut i = 1;
-    while i < a.len() {
-        match a[i].as_str() {
-            "--addr" if i + 1 < a.len() => { addr = a[i + 1].clone(); i += 2; }
-            "--size" if i + 1 < a.len() => {
-                if let Some((ws, hs)) = a[i + 1].split_once('x') {
-                    w = ws.parse().unwrap_or(1920);
-                    h = hs.parse().unwrap_or(1080);
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--addr" if i + 1 < argv.len() => { a.addr = argv[i + 1].clone(); i += 2; }
+            "--size" if i + 1 < argv.len() => {
+                if let Some((ws, hs)) = argv[i + 1].split_once('x') {
+                    a.w = ws.parse().unwrap_or(1920);
+                    a.h = hs.parse().unwrap_or(1080);
                 }
                 i += 2;
             }
-            "--fb" if i + 1 < a.len() => { fb = a[i + 1].clone(); i += 2; }
-            "--input" if i + 1 < a.len() => { input = a[i + 1].clone(); i += 2; }
+            "--fb" if i + 1 < argv.len() => { a.fb = argv[i + 1].clone(); i += 2; }
+            "--input" if i + 1 < argv.len() => { a.input = argv[i + 1].clone(); i += 2; }
+            "--ws" => {
+                // Optional address argument; default 0.0.0.0:6080 if next token is a flag
+                // or absent.
+                if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
+                    a.ws = Some(argv[i + 1].clone());
+                    i += 2;
+                } else {
+                    a.ws = Some("0.0.0.0:6080".to_string());
+                    i += 1;
+                }
+            }
             _ => i += 1,
         }
     }
-    (addr, w, h, fb, input)
+    a
 }
 
 fn main() {
-    let (addr, w, h, fb_path, input_path) = parse_args();
+    let args = parse_args();
     eprintln!("[easy-os-launcher] host={} size={}x{} fb={} input={}",
-        easy_launcher::platform::current_platform(), w, h, fb_path, input_path);
+        easy_launcher::platform::current_platform(), args.w, args.h, args.fb, args.input);
 
-    let mut backend: Box<dyn PlatformBackend> = pick_backend(w, h, &fb_path, &input_path);
+    let mut backend: Box<dyn PlatformBackend> =
+        pick_backend(args.w, args.h, &args.fb, &args.input);
 
-    let listener = match TcpListener::bind(&addr) {
+    // Optional WebSocket listener: bridge each WS client to the RFB port on loopback.
+    if let Some(ws_addr) = args.ws.clone() {
+        let rfb_target = loopback_of(&args.addr);
+        match TcpListener::bind(&ws_addr) {
+            Ok(l) => {
+                eprintln!("[easy-os-launcher] WebSocket (noVNC) listening on {ws_addr} -> {rfb_target}");
+                std::thread::spawn(move || {
+                    for conn in l.incoming() {
+                        match conn {
+                            Ok(sock) => {
+                                let target = rfb_target.clone();
+                                std::thread::spawn(move || {
+                                    let _ = easy_launcher::ws::bridge(sock, &target);
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            Err(e) => eprintln!("[easy-os-launcher] bind ws {ws_addr} failed: {e}"),
+        }
+    }
+
+    let listener = match TcpListener::bind(&args.addr) {
         Ok(l) => l,
-        Err(e) => { eprintln!("[easy-os-launcher] bind {addr} failed: {e}"); std::process::exit(1); }
+        Err(e) => { eprintln!("[easy-os-launcher] bind {} failed: {e}", args.addr); std::process::exit(1); }
     };
     listener.set_nonblocking(true).ok();
-    eprintln!("[easy-os-launcher] VNC listening on {addr} (backend={})", backend.name());
+    eprintln!("[easy-os-launcher] VNC listening on {} (backend={})", args.addr, backend.name());
 
     let mut clients: Vec<RfbServer> = Vec::new();
 
     loop {
-        // Accept new VNC clients.
         match listener.accept() {
             Ok((sock, peer)) => {
                 eprintln!("[easy-os-launcher] client {peer} connecting");
@@ -70,10 +121,8 @@ fn main() {
             Err(e) => eprintln!("[easy-os-launcher] accept error: {e}"),
         }
 
-        // Pump the easyos backend (refresh the framebuffer).
         backend.tick();
 
-        // Service each client: read its messages (decode input), then send updates.
         let mut i = 0;
         while i < clients.len() {
             let mut alive = true;
@@ -98,7 +147,16 @@ fn main() {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(16)); // ~60 Hz loop
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+/// Turn a bind address like `0.0.0.0:5900` into a loopback address clients can dial:
+/// `127.0.0.1:5900`.
+fn loopback_of(addr: &str) -> String {
+    match addr.rsplit_once(':') {
+        Some((_host, port)) => format!("127.0.0.1:{port}"),
+        None => addr.to_string(),
     }
 }
 

@@ -18,4 +18,5 @@
 pub mod fb;
 pub mod input;
 pub mod rfb;
+pub mod ws;
 pub mod platform;
