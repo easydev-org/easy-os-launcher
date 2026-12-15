@@ -85,6 +85,30 @@ cargo test            # unit + the RFB e2e integration test
 # any VNC client -> host:5900; a browser running noVNC -> ws://host:6080 (no proxy).
 ```
 
+## Scope & known boundaries
+
+This repo is the **no-KVM host-integration path only**: easyos's services run as
+native host processes (base-linux) and the launcher exposes/controls them over
+VNC. It deliberately does **not** boot the microkernel under QEMU/KVM — that is
+the job of the `easy-os-kernel` and `easy-os-servers` repos (their regress
+workflow already boots the real kernel + the full service set).
+
+What is and is not covered here:
+
+- **Linux x86_64**: full path real — base-linux product chain -> real fb.raw ->
+  launcher -> VNC, byte-for-byte frame + real input-ring slots (see the `e2e`
+  workflow's `launcher-base` job).
+- **Linux arm64**: the launcher itself builds and its tests pass on
+  `ubuntu-26.04-arm` (`ci` workflow). But an end-to-end **easyos-on-arm** run is
+  not covered, because the easyos kernel/runtime were x86_64-only. The kernel
+  repo now has aarch64/riscv64 *bring-up* kernels (boot + device-tree + UART,
+  verified under QEMU TCG), but the full microkernel + services on arm are not
+  yet ported, so there is nothing to launch there through this repo.
+- **Windows / macOS / Android**: `PlatformBackend` seams exist; not implemented.
+- **Real desktop content**: the base-linux compositor's frame is a genuine
+  composite (background + window decorations) but still an early renderer (no
+  title-bar text/icons yet).
+
 ## Roadmap
 
 - **Linux display**: right now the easyos desktop chain writes the composed frame
