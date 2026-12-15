@@ -54,6 +54,26 @@ servers) host-agnostic.
 - **Windows / macOS / Android backends**: declared seams implementing the same
   `PlatformBackend` trait — the VNC layer is identical; only the host glue differs.
 
+### Verified against a REAL desktop frame
+
+The relay is not only tested against synthetic images. A full run of the easyos
+base-linux desktop chain (`base_linux_desktop.sh`: real init -> compositor ->
+wayland client -> host-fb sink) produces a 1920x1080 ARGB frame. Reconstructing
+the framebuffer from the Raw rectangles the VNC server sends is **byte-identical**
+to that `fb.raw` (8,294,400 bytes, all 2,073,600 pixels) — background, tiled
+window decorations and the client blit included. The frame is redrawn by
+`desktop::draw_background` + `tile` + `draw_decorations` + `blit_client`, i.e. a
+real composited desktop (this is still an early renderer: title-bar text/icons are
+not drawn yet and the client shm content is a stand-in on base-linux).
+
+Two bugs found and fixed while proving this:
+- the launcher was forcing the RFB X/alpha byte to 0, so every pixel differed in
+  byte 3 from a real ARGB frame (RGB was right, byte 3 was not). Now 0xAARRGGBB is
+  carried through end to end.
+- (in easyrt / servers, not this repo) the host-fb sink could report PRESENTED
+  without ever writing a pixel because `host_open` lacked `O_CREAT`; fixed so the
+  desktop chain's own PASS is trustworthy.
+
 ## Build & run
 
 ```sh
