@@ -113,7 +113,8 @@ impl PlatformBackend for LinuxBackend {
                     let b = data[o] as u32;
                     let g = data[o + 1] as u32;
                     let r = data[o + 2] as u32;
-                    *p = (r << 16) | (g << 8) | b;
+                    let x = data[o + 3] as u32; // source X/alpha, preserved for exactness
+                    *p = (x << 24) | (r << 16) | (g << 8) | b;
                 }
                 // Cheap change check: compare against the current buffer.
                 if self.fb.px[..] != frame[..] {

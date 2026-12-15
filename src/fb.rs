@@ -7,7 +7,8 @@
 pub struct Framebuffer {
     pub width: u16,
     pub height: u16,
-    /// Pixels as 0x00RRGGBB (the RFB "RPB"/BGRX wire order is produced at send time).
+    /// Pixels as 0xAARRGGBB. The top byte is the source's X/alpha byte and is
+    /// preserved so a real ARGB frame round-trips byte-for-byte over the wire.
     pub px: Vec<u32>,
     /// One dirty flag per 32x32 tile; the RFB server sends only dirty tiles.
     dirty: Vec<bool>,
@@ -90,11 +91,13 @@ impl Framebuffer {
         for row in 0..h {
             for col in 0..w {
                 let p = self.px[(y + row) as usize * self.width as usize + (x + col) as usize];
-                // RFB raw pixels, little-endian: B, G, R, X for a BGRX format.
+                // RFB raw pixels, little-endian: B, G, R, X. X is carried through from
+                // the source's top byte (a real compositor frame has 0xFF there), so the
+                // relay is byte-exact; synthetic fills with 0x00RRGGBB emit X=0.
                 out.push((p & 0xff) as u8);          // B
                 out.push(((p >> 8) & 0xff) as u8);   // G
                 out.push(((p >> 16) & 0xff) as u8);  // R
-                out.push(0);                          // X
+                out.push(((p >> 24) & 0xff) as u8);  // X / alpha
             }
         }
         out
