@@ -12,12 +12,18 @@ jobs:
       fail-fast: false
       matrix:
         # The RFB/VNC core and framebuffer/input layers are host-agnostic; build and
-        # test them on every host OS we intend to support.
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # test them on every host OS/arch we intend to support. ubuntu-24.04-arm is
+        # GitHub's free arm64 hosted runner for public repos.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: show target
+        run: |
+          rustc -vV
+          uname -a || true
 
       - name: cargo build
         run: cargo build --verbose
