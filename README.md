@@ -38,8 +38,14 @@ servers) host-agnostic.
   bytes (including BGRX pixel order and a decoded PointerEvent).
 - **Proven through the browser path**: `tests/ws_e2e.rs` does the RFC 6455 upgrade
   and then the whole RFB handshake *inside WebSocket frames* through the bridge and
-  checks the pixel, and a live run of `--ws` was driven by a browser-style client
-  to the same result.
+  checks the pixel.
+- **Proven on the real binary, in CI**: `tests/launcher_bin_e2e.rs` spawns the
+  actual `easy-os-launcher` process, connects over TCP, does the RFB handshake,
+  requests a frame and asserts **every pixel** equals the compositor-format source
+  frame byte-for-byte, then sends a pointer+key event and asserts the exact
+  easyos 64-byte input-ring slots (`ABS_X=10, ABS_Y=5, BTN_LEFT=1, keycode 'a'=1`).
+  This runs on every `cargo test`, so the Linux backend's frame relay and input
+  injection are verified on a clean runner, not only by hand.
 - **Linux backend**: reads the easyos desktop's composed frame (host-fb sink) into
   the framebuffer — a byte-exact passthrough of the compositor's BGRX — and writes
   VNC input into easyos's input ring in the **real 64-byte slot layout** the
