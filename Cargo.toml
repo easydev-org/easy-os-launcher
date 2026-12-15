@@ -1,0 +1,20 @@
+[package]
+name = "easy-os-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "easyos host-platform launcher: per-OS base backends (linux/windows/macos/android) + a VNC/noVNC display & input bridge"
+license = "MIT"
+
+# Host-native (std) program: the launcher runs ON the host OS and drives easyos in
+# base mode (its services as host processes), then exposes the framebuffer + input
+# over RFB/VNC so a browser (noVNC) can see and control easyos.
+
+[lib]
+name = "easy_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "easy-os-launcher"
+path = "src/main.rs"
+
+[dependencies]
