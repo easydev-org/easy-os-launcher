@@ -1,24 +1,22 @@
 name: e2e
 
-# END-TO-END: launch easyos (kernel + services) and drive it through the launcher.
+# END-TO-END for the launcher: boot easyos WITHOUT KVM — i.e. the base-linux mode,
+# where easyos's services run natively as host processes (no VM, no QEMU, no KVM).
+# That is exactly the scenario the launcher owns: it is the host-platform
+# integration layer that brings up the easyos service chain as host processes,
+# takes the resulting framebuffer, and exposes/controls it over VNC.
 #
-# Two jobs, both REAL (no fallback, no fake-green):
+# (KVM / QEMU / real-microkernel boot belongs to the kernel and servers repos, NOT
+#  here. This workflow never runs qemu and never touches /dev/kvm.)
 #
-#   kernel-kvm   : boots the easyos MICROKERNEL under QEMU/KVM and asserts the whole
-#                  desktop service set comes up (bootinit -> init -> gpu/input/
-#                  compositor/client) -> DESKTOP_ALL_PASS. This is "easyos boots its
-#                  kernel + many services". KVM is REQUIRED; we never fall back to TCG.
+# One job: run the REAL base-linux product chain (the REAL init brings up fs + net +
+# desktop services as host processes) to produce a real 1920x1080 framebuffer, then
+# run THIS repo's launcher against that framebuffer and drive it with a VNC client:
+# handshake, Raw framebuffer pull (assert byte-identical to easyos's fb.raw), and
+# inject pointer+key (assert the exact easyos 64-byte input-ring slots).
 #
-#   launcher-base: runs the easyos base-linux product chain (the REAL init brings up
-#                  fs + net + desktop services as host processes) to produce a real
-#                  framebuffer, then runs THIS repo's launcher against that
-#                  framebuffer and drives it with a VNC client (handshake + a Raw
-#                  framebuffer pull + injected pointer/key), asserting the pixels and
-#                  the input ring. This is "the launcher launches easyos services and
-#                  displays/controls them over VNC".
-#
-# Everything is fetched from public sources (cargo git deps + the kernel Release +
-# checkouts of the sibling repos); no tokens, no third-party artifact actions.
+# Everything is fetched from public sources (cargo git deps + checkouts of the
+# sibling repos + mkmanifest.py from the kernel Release); no tokens.
 
 on:
   workflow_dispatch:
@@ -28,105 +26,8 @@ env:
   KERNEL_RELEASE_TAG: kernel-latest
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # REAL microkernel boot (KVM required).
-  # ---------------------------------------------------------------------------
-  kernel-kvm:
-    name: easyos kernel + services (QEMU/KVM)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    steps:
-      - name: Checkout servers (tests + service crates)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.ORG }}/easy-os-servers
-          path: servers
-
-      - name: Checkout userland (mkcpio.py, idl)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.ORG }}/easy-os-userland
-          path: userland
-
-      - name: Download kernel.elf + mkmanifest.py from the public Release
-        run: |
-          set -euo pipefail
-          base="https://github.com/${ORG}/easy-os-kernel/releases/download/${KERNEL_RELEASE_TAG}"
-          mkdir -p kernel-layout/build kernel-layout/testprog
-          curl -fsSL "$base/kernel.elf"    -o kernel-layout/build/kernel.elf
-          curl -fsSL "$base/mkmanifest.py" -o kernel-layout/testprog/mkmanifest.py
-          test -s kernel-layout/build/kernel.elf || { echo "::error::kernel.elf download failed/empty"; exit 1; }
-          ls -l kernel-layout/build/kernel.elf
-
-      - name: Require KVM (no TCG fallback)
-        run: |
-          set -euo pipefail
-          if [ ! -e /dev/kvm ]; then
-            echo "::error::/dev/kvm not available — KVM required, refusing TCG."
-            exit 1
-          fi
-          sudo chmod 666 /dev/kvm
-          sudo aa-complain /usr/bin/qemu-system-x86_64 2>/dev/null || true
-          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.qemu-system-x86_64 2>/dev/null || true
-          out=$(timeout 3 qemu-system-x86_64 -accel kvm -machine none -nodefaults \
-                  -display none -monitor none -S </dev/null 2>&1 || true)
-          echo "$out" | head -5
-          if echo "$out" | grep -qi "could not access kvm\|permission denied\|failed to initialize kvm"; then
-            echo "::error::KVM unusable: $out"; exit 1
-          fi
-
-      - name: Install tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 squashfs-tools util-linux-extra cpio
-          rustup toolchain install stable --profile minimal
-          rustup target add x86_64-unknown-none
-          qemu-system-x86_64 --version | head -1
-
-      - name: Build servers (cargo fetches all git deps) + regenerate RPC
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          mkdir -p userland/build/deps
-          ln -sfn "$PWD/servers" userland/build/deps/easy-os-servers
-          mkdir -p servers/build
-          for idl in userland/idl/*.idl; do
-            [ -f "$idl" ] || continue
-            base="$(basename "$idl" .idl)"
-            python3 userland/idl/idlgen.py "$idl" "servers/build/${base}_rpc.rs"
-          done
-          cd servers
-          # services build for the kernel target (no_std)
-          cargo build --release --target x86_64-unknown-none --workspace 2>&1 | tail -5
-
-      - name: Boot REAL kernel -> desktop services (KVM)
-        env:
-          EASY_KERNEL: ${{ github.workspace }}/kernel-layout
-          EASY_USERLAND: ${{ github.workspace }}/userland
-          EASY_QEMU_CPU: host
-        run: |
-          set -o pipefail
-          sudo chmod 666 /dev/kvm
-          cd servers
-          bash tests/desktop_regress.sh 2>&1 | tee "${{ github.workspace }}/desktop_regress.log"
-          grep -q "DESKTOP_ALL_PASS" "${{ github.workspace }}/desktop_regress.log" \
-            || { echo "::error::kernel+services desktop chain did not pass"; exit 1; }
-
-      - name: Upload logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: kernel-kvm-logs
-          path: |
-            desktop_regress.log
-            /tmp/desktopreg/serial.log
-          if-no-files-found: ignore
-
-  # ---------------------------------------------------------------------------
-  # launcher drives the REAL easyos service chain (base-linux) over VNC.
-  # ---------------------------------------------------------------------------
   launcher-base:
-    name: launcher -> easyos services -> VNC (base-linux)
+    name: launcher -> easyos services -> VNC (base-linux, no KVM)
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -271,6 +172,7 @@ jobs:
           want = [(3, 0, 10), (3, 1, 5), (1, 272, 1), (1, 30, 1)]
           assert vals[:4] == want, vals
           print("easyos input ring got the injected pointer+key slots:", vals[:4])
+          print("LAUNCHER_BASE_E2E_OK")
           PY
 
       - name: Upload logs on failure
