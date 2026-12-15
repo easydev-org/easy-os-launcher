@@ -22,13 +22,15 @@ pub trait PlatformBackend {
     fn tick(&mut self);
 }
 
+// The Linux backend relies on unix file APIs (pwrite into the input ring), so it is
+// only compiled on unix hosts. Windows/macOS/Android seams are always present.
+#[cfg(unix)]
 pub mod linux;
 pub mod macos;
 pub mod windows;
 pub mod android;
 
-/// Which host we're on, as a runtime tag (each backend is also cfg-gated so a given
-/// host only builds its own).
+/// Which host we're on, as a runtime tag.
 pub fn current_platform() -> &'static str {
     if cfg!(target_os = "linux") { "linux" }
     else if cfg!(target_os = "macos") { "macos" }

@@ -5,8 +5,8 @@
 //!
 //! It listens for RFB/VNC clients, handshakes, pumps the platform backend (which
 //! produces the easyos framebuffer), sends dirty rectangles, and injects pointer/
-//! keyboard input back into easyos. A browser can attach via noVNC pointed at this
-//! address (a websocket<->TCP bridge is the only extra piece for pure browser use).
+//! keyboard input back into easyos. A browser attaches via noVNC pointed at this
+//! address (a websocket<->TCP bridge is the only extra piece for pure-browser use).
 
 use std::net::TcpListener;
 use std::time::Duration;
@@ -45,7 +45,6 @@ fn main() {
     eprintln!("[easy-os-launcher] host={} size={}x{} fb={} input={}",
         easy_launcher::platform::current_platform(), w, h, fb_path, input_path);
 
-    // Pick the backend for this host.
     let mut backend: Box<dyn PlatformBackend> = pick_backend(w, h, &fb_path, &input_path);
 
     let listener = match TcpListener::bind(&addr) {
@@ -78,12 +77,9 @@ fn main() {
         let mut i = 0;
         while i < clients.len() {
             let mut alive = true;
-            // Non-blocking poll of one message per iteration keeps this responsive.
             clients[i].stream.set_nonblocking(true).ok();
             match clients[i].poll() {
-                Ok(events) => {
-                    for ev in &events { backend.send_input(ev); }
-                }
+                Ok(events) => { for ev in &events { backend.send_input(ev); } }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => { alive = false; }
             }
@@ -110,19 +106,18 @@ fn main() {
 fn pick_backend(w: u16, h: u16, fb: &str, input: &str) -> Box<dyn PlatformBackend> {
     Box::new(easy_launcher::platform::linux::LinuxBackend::new(w, h, fb, input))
 }
+
 #[cfg(target_os = "windows")]
 fn pick_backend(w: u16, h: u16, _fb: &str, _input: &str) -> Box<dyn PlatformBackend> {
     Box::new(easy_launcher::platform::windows::WindowsBackend::new(w, h))
 }
+
 #[cfg(target_os = "macos")]
 fn pick_backend(w: u16, h: u16, _fb: &str, _input: &str) -> Box<dyn PlatformBackend> {
     Box::new(easy_launcher::platform::macos::MacosBackend::new(w, h))
 }
+
 #[cfg(target_os = "android")]
 fn pick_backend(w: u16, h: u16, _fb: &str, _input: &str) -> Box<dyn PlatformBackend> {
     Box::new(easy_launcher::platform::android::AndroidBackend::new(w, h))
-}
-#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos", target_os = "android")))]
-fn pick_backend(w: u16, h: u16, _fb: &str, _input: &str) -> Box<dyn PlatformBackend> {
-    Box::new(easy_launcher::platform::linux::LinuxBackend::new(w, h, "/tmp/easyos-fb.raw", "/tmp/easyos-input.ring"))
 }

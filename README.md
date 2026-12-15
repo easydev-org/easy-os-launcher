@@ -34,7 +34,10 @@ servers) host-agnostic.
   framebuffer update over a real loopback TCP socket and asserts the exact wire
   bytes (including BGRX pixel order and a decoded PointerEvent).
 - **Linux backend**: reads the easyos desktop's composed frame (host-fb sink) into
-  the framebuffer and appends VNC input to easyos's input ring.
+  the framebuffer — a byte-exact passthrough of the compositor's BGRX — and writes
+  VNC input into easyos's input ring in the **real 64-byte slot layout** the
+  compositor drains: `{seq:u64, etype:u32, ecode:u32, eval:u32}` in Linux evdev
+  semantics (EV_ABS ABS_X/Y, EV_KEY BTN_LEFT, keysym->keycode).
 - **Windows / macOS / Android backends**: declared seams implementing the same
   `PlatformBackend` trait — the VNC layer is identical; only the host glue differs.
 
@@ -58,5 +61,7 @@ cargo test            # unit + the RFB e2e integration test
   open a URL.
 - **Windows/macOS/Android base**: implement the easyrt host backends and fill the
   corresponding `PlatformBackend`.
-- **Input**: feed VNC pointer/keysyms into easyos's input ring in the exact 64-byte
-  event format the compositor consumes.
+- **Input seam**: the launcher now speaks the exact easyos 64-byte slot / evdev
+  layout; the remaining step is an input-driver stand-in (symmetric to the host-fb
+  sink) that copies this host ring file into the memfd-backed ring the compositor
+  maps — then VNC pointer/keys drive the desktop with no code change here.
